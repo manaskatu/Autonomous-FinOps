@@ -1,0 +1,6 @@
+build/
+__pycache__/
+*.pyc
+deploy.config.json
+node_modules/
+dist/

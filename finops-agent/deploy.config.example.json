@@ -1,0 +1,8 @@
+{
+  "domain": "finops.example.com",
+  "admin_email": "you@example.com",
+  "app_name": "finops-agent",
+  "hosted_zone_id": "",
+  "profile": "",
+  "daily_chat_limit": "100"
+}

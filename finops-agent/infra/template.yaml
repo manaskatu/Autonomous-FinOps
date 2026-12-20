@@ -1,0 +1,993 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Autonomous FinOps Agent - AgentCore Runtime + Gateway + Memory, Amazon Nova, Cognito, CloudFront, Route 53. No containers.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Site}
+        Parameters: [DomainName, HostedZoneId, AdminEmail]
+      - Label: {default: Naming}
+        Parameters: [AppName, AppId, GatewayName, InferencePrefix]
+      - Label: {default: Limits}
+        Parameters: [DailyChatLimit]
+      - Label: {default: Build artifacts (set by scripts/deploy.py)}
+        Parameters: [ArtifactBucket, BackendKey, AgentKey]
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: Fully qualified site name, for example finops.example.com. Must sit inside the hosted zone below.
+  AppName:
+    Type: String
+    Default: finops-agent
+    AllowedPattern: '^[a-z][a-z0-9-]{2,20}$'
+    ConstraintDescription: 3 to 21 characters, lower case letters, digits and hyphens, starting with a letter
+    Description: Prefix for every named resource (tables, functions, topic, user pool). Change it to run a second copy in the same account.
+  AppId:
+    Type: String
+    Default: finops_agent
+    AllowedPattern: '^[a-z][a-z0-9_]{2,30}$'
+    ConstraintDescription: lower case letters, digits and underscores (AgentCore names do not allow hyphens)
+    Description: Same name as AppName with underscores instead of hyphens. Used for the AgentCore Runtime and Memory names.
+  GatewayName:
+    Type: String
+    Default: ''
+    Description: Optional. AgentCore Gateway names cannot change after creation; set this only to keep the name of an existing gateway. Empty = AppName-gateway.
+  InferencePrefix:
+    Type: String
+    Default: us
+    AllowedValues: [us, eu, apac, global]
+    Description: Prefix of the Amazon Nova cross-region inference profiles for the stack region (us, eu or apac).
+  HostedZoneId:
+    Type: String
+  ArtifactBucket:
+    Type: String
+  BackendKey:
+    Type: String
+  AgentKey:
+    Type: String
+  AdminEmail:
+    Type: String
+    Description: First administrator. Cognito emails a temporary password to this address and the SNS topic subscribes it.
+  DailyChatLimit:
+    Type: Number
+    Default: 100
+
+Conditions:
+  HasGatewayName: !Not [!Equals [!Ref GatewayName, '']]
+
+Resources:
+  # ------------------------------------------------------------------ Storage and messaging
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${AppName}-site-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref AppName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: g1pk, AttributeType: S}
+        - {AttributeName: g1sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema: [{AttributeName: g1pk, KeyType: HASH}, {AttributeName: g1sk, KeyType: RANGE}]
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+
+  NotifyTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AppName}-notifications
+      Subscription:
+        - {Protocol: email, Endpoint: !Ref AdminEmail}
+
+  LoginTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${AppName}-login-history
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: userSub, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: g1pk, AttributeType: S}
+        - {AttributeName: g1sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: userSub, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema: [{AttributeName: g1pk, KeyType: HASH}, {AttributeName: g1sk, KeyType: RANGE}]
+          Projection: {ProjectionType: ALL}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+
+  # ------------------------------------------------------------------ Identity (self sign-up with email confirmation; the admins group can approve and change settings)
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AppName}-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig: {AllowAdminCreateUserOnly: false}
+      LambdaConfig:
+        PostAuthentication: !GetAtt LoginFunction.Arn
+        PostConfirmation: !GetAtt LoginFunction.Arn
+      Policies:
+        PasswordPolicy: {MinimumLength: 12, RequireLowercase: true, RequireUppercase: true, RequireNumbers: true, RequireSymbols: false}
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{Name: verified_email, Priority: 1}]
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub ${AppName}-web
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile, aws.cognito.signin.user.admin]
+      CallbackURLs: [!Sub 'https://${DomainName}/']
+      LogoutURLs: [!Sub 'https://${DomainName}/']
+      SupportedIdentityProviders: [COGNITO]
+      ExplicitAuthFlows: [ALLOW_ADMIN_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH, ALLOW_USER_SRP_AUTH]
+      AccessTokenValidity: 8
+      IdTokenValidity: 8
+      RefreshTokenValidity: 30
+      TokenValidityUnits: {AccessToken: hours, IdToken: hours, RefreshToken: days}
+      PreventUserExistenceErrors: ENABLED
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub ${AppName}-${AWS::AccountId}
+      UserPoolId: !Ref UserPool
+
+  AdminUser:
+    Type: AWS::Cognito::UserPoolUser
+    Properties:
+      UserPoolId: !Ref UserPool
+      Username: !Ref AdminEmail
+      DesiredDeliveryMediums: [EMAIL]
+      UserAttributes:
+        - {Name: email, Value: !Ref AdminEmail}
+        - {Name: email_verified, Value: 'true'}
+
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: admins
+      Description: Can approve actions, change settings, run scans and read the login history
+
+  AdminInGroup:
+    Type: AWS::Cognito::UserPoolUserToGroupAttachment
+    DependsOn: AdminUser
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: !Ref AdminsGroup
+      Username: !Ref AdminEmail
+
+  # ------------------------------------------------------------------ IAM
+  LoginRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: write-login-history
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt LoginTable.Arn
+
+  # Read-only analysis role: API (dashboard), tools Lambda (agent tools), scheduler (daily scan).
+  ReadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: read-only-analysis
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                  - ce:GetAnomalies
+                  - ce:GetSavingsPlansCoverage
+                  - ce:GetSavingsPlansUtilization
+                  - ce:GetSavingsPlansPurchaseRecommendation
+                  - ce:GetReservationCoverage
+                  - cost-optimization-hub:ListRecommendations
+                  - cost-optimization-hub:GetRecommendation
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListMetrics
+                  - cloudtrail:LookupEvents
+                  - tag:GetResources
+                  - compute-optimizer:GetEC2InstanceRecommendations
+                  - compute-optimizer:GetEBSVolumeRecommendations
+                  - compute-optimizer:GetLambdaFunctionRecommendations
+                  - compute-optimizer:GetAutoScalingGroupRecommendations
+                  - compute-optimizer:GetECSServiceRecommendations
+                  - compute-optimizer:GetIdleRecommendations
+                  - compute-optimizer:GetEnrollmentStatus
+                  - lambda:ListFunctions
+                  - lambda:ListProvisionedConcurrencyConfigs
+                  - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeAutoScalingInstances
+                  - ecs:ListClusters
+                  - ecs:ListServices
+                  - ecs:DescribeServices
+                  - ecs:DescribeTaskDefinition
+                  - ecs:ListTasks
+                  - ecs:DescribeTasks
+                  - ec2:DescribeInstanceTypes
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeSnapshots
+                  - ec2:DescribeImages
+                  - ec2:DescribeInstances
+                  - ec2:DescribeRegions
+                  - rds:DescribeDBInstances
+                  - sagemaker:ListEndpoints
+                  - sagemaker:DescribeEndpoint
+                  - sagemaker:DescribeEndpointConfig
+                  - sagemaker:ListNotebookInstances
+                  - sagemaker:ListTags
+                  - bedrock:ListProvisionedModelThroughputs
+                  - bedrock:ListCustomModels
+                Resource: '*'
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource: [!GetAtt Table.Arn, !Sub '${Table.Arn}/index/*']
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppName}-worker'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppName}-executor'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppName}-scheduler'
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotifyTopic
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:Query]
+                Resource: [!GetAtt LoginTable.Arn, !Sub '${LoginTable.Arn}/index/*']
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: worker
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: bedrock-agentcore:InvokeAgentRuntime
+                Resource: !Sub 'arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*'
+
+  # The only identity that can change anything. Tag conditions here are a second lock behind the checks in code.
+  ExecutorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: executor
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadState
+                Effect: Allow
+                Action:
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeVolumesModifications
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeSnapshots
+                  - ec2:DescribeImages
+                  - sagemaker:DescribeNotebookInstance
+                  - sagemaker:DescribeEndpoint
+                  - sagemaker:ListTags
+                Resource: '*'
+              - Sid: ActOnManagedOnly
+                Effect: Allow
+                Action:
+                  - ec2:ModifyVolume
+                  - ec2:DeleteVolume
+                  - ec2:ReleaseAddress
+                  - ec2:DeleteSnapshot
+                  - sagemaker:StopNotebookInstance
+                  - sagemaker:DeleteEndpoint
+                Resource: '*'
+                Condition:
+                  StringEquals: {'aws:ResourceTag/finops-managed': 'true'}
+              - Sid: ClearTaggingCache
+                Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt Table.Arn
+                Condition:
+                  ForAllValues:StringEquals: {'dynamodb:LeadingKeys': ['CACHE#tagging2']}
+              - Sid: ApplyApprovedTagPlans
+                Effect: Allow
+                Action:
+                  - tag:TagResources
+                  - tag:GetResources
+                  - lambda:TagResource
+                  - logs:TagResource
+                  - logs:TagLogGroup
+                  - acm:AddTagsToCertificate
+                  - cloudfront:TagResource
+                  - events:TagResource
+                  - glue:TagResource
+                  - dynamodb:TagResource
+                  - sns:TagResource
+                  - sqs:TagQueue
+                  - secretsmanager:TagResource
+                  - kms:TagResource
+                  - rds:AddTagsToResource
+                  - ecs:TagResource
+                  - states:TagResource
+                  - cognito-idp:TagResource
+                  - bedrock-agentcore:TagResource
+                  - ec2:CreateTags
+                Resource: '*'
+                Condition:
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: [Name, Environment, Owner, Project, CostCenter]
+              - Sid: ApplyTagsS3
+                Effect: Allow
+                Action: [s3:PutBucketTagging, s3:GetBucketTagging]
+                Resource: 'arn:aws:s3:::*'
+              - Sid: ApplyTagsApiGateway
+                Effect: Allow
+                Action: apigateway:PUT
+                Resource: !Sub 'arn:aws:apigateway:${AWS::Region}::/tags/*'
+              - Sid: SnapshotBeforeDelete
+                Effect: Allow
+                Action: ec2:CreateSnapshot
+                Resource: '*'
+              - Sid: TagOnlyFinopsKeys
+                Effect: Allow
+                Action: [ec2:CreateTags, sagemaker:AddTags]
+                Resource: '*'
+                Condition:
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: [finops-managed, finops-delete-after, finops-snapshot, finops-pre-delete]
+              - Sid: NeverProd
+                Effect: Deny
+                Action:
+                  - ec2:ModifyVolume
+                  - ec2:DeleteVolume
+                  - ec2:ReleaseAddress
+                  - ec2:DeleteSnapshot
+                  - sagemaker:StopNotebookInstance
+                  - sagemaker:DeleteEndpoint
+                Resource: '*'
+                Condition:
+                  StringEqualsIgnoreCase: {'aws:ResourceTag/env': ['prod', 'production']}
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query]
+                Resource: [!GetAtt Table.Arn, !Sub '${Table.Arn}/index/*']
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotifyTopic
+
+  GatewayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+      Policies:
+        - PolicyName: invoke-tools
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ToolsFunction.Arn
+
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock-agentcore.amazonaws.com}
+            Action: 'sts:AssumeRole'
+            Condition:
+              StringEquals: {'aws:SourceAccount': !Ref 'AWS::AccountId'}
+      Policies:
+        - PolicyName: runtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - 'arn:aws:bedrock:*::foundation-model/amazon.nova-*'
+                  - !Sub 'arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*.amazon.nova-*'
+              - Effect: Allow
+                Action: bedrock-agentcore:InvokeGateway
+                Resource: !GetAtt AgentGateway.GatewayArn
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:CreateEvent
+                  - bedrock-agentcore:ListEvents
+                  - bedrock-agentcore:GetEvent
+                  - bedrock-agentcore:ListSessions
+                  - bedrock-agentcore:GetMemory
+                  - bedrock-agentcore:RetrieveMemoryRecords
+                  - bedrock-agentcore:ListMemoryRecords
+                  - bedrock-agentcore:GetMemoryRecord
+                Resource: !GetAtt AgentMemory.MemoryArn
+              - Effect: Allow
+                Action: [dynamodb:UpdateItem, dynamodb:PutItem]
+                Resource: !GetAtt Table.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*'
+              - Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, cloudwatch:PutMetricData]
+                Resource: '*'
+              - Effect: Allow
+                Action: [bedrock-agentcore:GetWorkloadAccessToken, bedrock-agentcore:GetWorkloadAccessTokenForUserId]
+                Resource: '*'
+
+  # ------------------------------------------------------------------ Lambda
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${AppName}-api', RetentionInDays: 14}
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${AppName}-worker', RetentionInDays: 14}
+  ToolsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${AppName}-tools', RetentionInDays: 14}
+  ExecutorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${AppName}-executor', RetentionInDays: 30}
+  SchedulerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${AppName}-scheduler', RetentionInDays: 14}
+
+  LoginLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/aws/lambda/${AppName}-login-audit', RetentionInDays: 30}
+
+  LoginFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: LoginLogGroup
+    Properties:
+      FunctionName: !Sub '${AppName}-login-audit'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.logins.handler
+      Role: !GetAtt LoginRole.Arn
+      MemorySize: 256
+      Timeout: 10
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref BackendKey}
+      Environment:
+        Variables:
+          LOGIN_TABLE: !Ref LoginTable
+
+  LoginTriggerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LoginFunction
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ApiLogGroup
+    Properties:
+      FunctionName: !Sub '${AppName}-api'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.api.handler
+      Role: !GetAtt ReadRole.Arn
+      MemorySize: 1024
+      Timeout: 29
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref BackendKey}
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Table
+          TOPIC_ARN: !Ref NotifyTopic
+          WORKER_FUNCTION: !Sub '${AppName}-worker'
+          EXECUTOR_FUNCTION: !Sub '${AppName}-executor'
+          SCHEDULER_FUNCTION: !Sub '${AppName}-scheduler'
+          DAILY_CHAT_LIMIT: !Ref DailyChatLimit
+          LOGIN_TABLE: !Ref LoginTable
+
+  ToolsFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ToolsLogGroup
+    Properties:
+      FunctionName: !Sub '${AppName}-tools'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.tools.handler
+      Role: !GetAtt ReadRole.Arn
+      MemorySize: 1024
+      Timeout: 120
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref BackendKey}
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Table
+
+  WorkerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: WorkerLogGroup
+    Properties:
+      FunctionName: !Sub '${AppName}-worker'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.worker.handler
+      Role: !GetAtt WorkerRole.Arn
+      MemorySize: 512
+      Timeout: 600
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref BackendKey}
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Table
+          AGENT_RUNTIME_ARN: !GetAtt AgentRuntime.AgentRuntimeArn
+
+  ExecutorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ExecutorLogGroup
+    Properties:
+      FunctionName: !Sub '${AppName}-executor'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.executor.handler
+      Role: !GetAtt ExecutorRole.Arn
+      MemorySize: 512
+      Timeout: 120
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref BackendKey}
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Table
+          TOPIC_ARN: !Ref NotifyTopic
+
+  SchedulerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SchedulerLogGroup
+    Properties:
+      FunctionName: !Sub '${AppName}-scheduler'
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: app.scheduler.handler
+      Role: !GetAtt ReadRole.Arn
+      MemorySize: 1024
+      Timeout: 900
+      Code: {S3Bucket: !Ref ArtifactBucket, S3Key: !Ref BackendKey}
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Table
+          TOPIC_ARN: !Ref NotifyTopic
+          WORKER_FUNCTION: !Sub '${AppName}-worker'
+          EXECUTOR_FUNCTION: !Sub '${AppName}-executor'
+
+  DailyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AppName}-daily'
+      Description: Daily autonomous FinOps cycle. DISABLED by choice - admins start scans with the Scan now button. Set State to ENABLED to restore it.
+      ScheduleExpression: cron(0 6 * * ? *)
+      State: DISABLED
+      Targets:
+        - Id: scheduler
+          Arn: !GetAtt SchedulerFunction.Arn
+          Input: '{"trigger": "schedule"}'
+
+  DailyRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SchedulerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailyRule.Arn
+
+  # ------------------------------------------------------------------ AgentCore
+  AgentMemory:
+    Type: AWS::BedrockAgentCore::Memory
+    Properties:
+      Name: !Sub '${AppId}_memory'
+      Description: Short-term chat turns plus long-term facts and preferences per user
+      EventExpiryDuration: 30
+      MemoryStrategies:
+        - SemanticMemoryStrategy:
+            Name: semanticMemoryStrategy
+            Description: Facts such as exceptions, workloads and owners the user mentions
+            NamespaceTemplates: ['/facts/{actorId}/']
+        - UserPreferenceMemoryStrategy:
+            Name: userPreferenceMemoryStrategy
+            Description: Reporting preferences and thresholds
+            NamespaceTemplates: ['/preferences/{actorId}/']
+
+  AgentGateway:
+    Type: AWS::BedrockAgentCore::Gateway
+    Properties:
+      Name: !If [HasGatewayName, !Ref GatewayName, !Sub '${AppName}-gateway']
+      Description: FinOps data tools for the specialist agents
+      ProtocolType: MCP
+      AuthorizerType: AWS_IAM
+      RoleArn: !GetAtt GatewayRole.Arn
+
+  GatewayTarget:
+    Type: AWS::BedrockAgentCore::GatewayTarget
+    Properties:
+      GatewayIdentifier: !GetAtt AgentGateway.GatewayIdentifier
+      Name: tools
+      Description: Read-only FinOps tools and the recommendation backlog
+      CredentialProviderConfigurations:
+        - CredentialProviderType: GATEWAY_IAM_ROLE
+      TargetConfiguration:
+        Mcp:
+          Lambda:
+            LambdaArn: !GetAtt ToolsFunction.Arn
+            ToolSchema:
+              InlinePayload:
+                - Name: get_cost_summary
+                  Description: Spend for the last N full days grouped by SERVICE, REGION, LINKED_ACCOUNT, USAGE_TYPE or INSTANCE_TYPE, compared with the previous N days. Excludes credits and refunds.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      days: {Type: integer, Description: 'Number of days, 1 to 180. Default 30'}
+                      group_by: {Type: string, Description: 'SERVICE, REGION, LINKED_ACCOUNT, USAGE_TYPE or INSTANCE_TYPE'}
+                      service: {Type: string, Description: 'Optional exact service name to filter, for example Amazon Bedrock'}
+                      top_n: {Type: integer, Description: Number of groups to return}
+                - Name: get_daily_costs
+                  Description: Daily total cost series, optionally for one service.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      days: {Type: integer, Description: 'Number of days, 1 to 120'}
+                      service: {Type: string, Description: Optional exact service name}
+                - Name: get_commitment_coverage
+                  Description: Savings Plans and Reserved Instance coverage and utilization for the last 30 days plus the AWS Savings Plan purchase recommendation.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      dummy: {Type: string, Description: Unused}
+                - Name: get_optimization_hub
+                  Description: AWS Cost Optimization Hub recommendations (rightsizing, idle, Graviton). Reports if the hub is not enabled.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      dummy: {Type: string, Description: Unused}
+                - Name: get_cost_anomalies
+                  Description: Cost spikes from AWS Cost Anomaly Detection plus a computed comparison of the last 3 days against the previous 14 per service.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      days: {Type: integer, Description: 'Lookback days, 7 to 60'}
+                - Name: lookup_recent_changes
+                  Description: Summarised CloudTrail write events (who changed what, how often) to trace a spike to a deploy or person.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      days: {Type: integer, Description: 'Lookback days, 1 to 14'}
+                - Name: find_waste
+                  Description: Idle or orphaned EC2 and EBS resources with monthly cost - unattached volumes, gp2 volumes, unassociated Elastic IPs, orphaned snapshots, stopped instances.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      regions: {Type: string, Description: 'default (the stack region), all, or comma-separated region names. all is slower'}
+                - Name: get_tagging_candidates
+                  Description: Resources missing required tags, grouped by service and name or stack hint, with the evidence to choose values from, plus the admin's default tag values.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      dummy: {Type: string, Description: Unused}
+                - Name: propose_tag_plan
+                  Description: Draft a tag plan from group ids returned by get_tagging_candidates. Nothing is applied; one L2 approval item is created. Only missing required tags are added.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      agent: {Type: string, Description: Injected by the platform}
+                      entries:
+                        Type: array
+                        Description: One entry per group to tag
+                        Items:
+                          Type: object
+                          Properties:
+                            group_id: {Type: string, Description: Group id from get_tagging_candidates}
+                            tags:
+                              Type: object
+                              Description: Tag values to add. Only include tags you have evidence or a default for
+                              Properties:
+                                Name: {Type: string, Description: 'Use {resource_id} to use each resource id'}
+                                Environment: {Type: string, Description: Environment}
+                                Owner: {Type: string, Description: Owner}
+                                Project: {Type: string, Description: Project}
+                                CostCenter: {Type: string, Description: Cost center}
+                            reason: {Type: string, Description: Evidence used}
+                          Required: [group_id, tags]
+                    Required: [entries]
+                - Name: get_compute_optimizer
+                  Description: AWS Compute Optimizer findings - idle and over-provisioned EC2, EBS, Lambda, Auto Scaling groups and ECS services, with estimated monthly savings.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      dummy: {Type: string, Description: Unused}
+                - Name: check_tagging
+                  Description: Tag compliance of every taggable resource (Resource Groups Tagging API) against the required tag keys, with the list of non-compliant resources.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      regions: {Type: string, Description: 'default, all, or comma-separated region names'}
+                - Name: get_ai_spend
+                  Description: Bedrock usage per model from CloudWatch (requests, tokens, latency) with estimated cost, model mix and savings opportunities.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      days: {Type: integer, Description: 'Days, 1 to 30. Default 14'}
+                - Name: get_ai_usage_by_feature
+                  Description: Tokens and estimated cost per agent of this platform and model (the platform's own AI usage log).
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      days: {Type: integer, Description: 'Days, 1 to 60. Default 7'}
+                - Name: find_ai_waste
+                  Description: Idle SageMaker endpoints and notebooks, Bedrock provisioned throughput and custom models.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      regions: {Type: string, Description: 'default, all, or comma-separated region names'}
+                - Name: list_recommendations
+                  Description: The scored recommendation backlog, highest priority first.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      status: {Type: string, Description: 'Comma-separated: OPEN, APPROVED, GRACE, EXECUTED, REJECTED, DISMISSED, ACCEPTED. Default OPEN'}
+                      category: {Type: string, Description: 'cloud or ai'}
+                - Name: save_recommendation
+                  Description: Add a finding to the backlog. The autonomy tier is set by policy from the action name. Executable actions are gp2_to_gp3, delete_unattached_volume, release_eip, stop_sagemaker_notebook, delete_old_snapshot, delete_sagemaker_endpoint; any other action is recommend-only.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      agent: {Type: string, Description: Injected by the platform}
+                      title: {Type: string, Description: Short title}
+                      category: {Type: string, Description: 'cloud or ai'}
+                      action: {Type: string, Description: Action name}
+                      resource_id: {Type: string, Description: 'Resource, model or feature the finding is about'}
+                      region: {Type: string, Description: Region}
+                      monthly_savings: {Type: number, Description: Estimated monthly saving in USD}
+                      confidence: {Type: number, Description: 0 to 1}
+                      risk: {Type: integer, Description: '1 low to 3 high'}
+                      effort: {Type: integer, Description: '1 low to 3 high'}
+                      quality_risk: {Type: integer, Description: '1 low to 3 high (AI quality risk)'}
+                      evidence: {Type: string, Description: The data behind the finding}
+                    Required: [title, action, resource_id]
+                - Name: get_policy
+                  Description: Autonomy tiers, executable actions, never-allowed actions, guardrails and current settings.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      dummy: {Type: string, Description: Unused}
+                - Name: list_exceptions
+                  Description: Registry of resources or features that must not be optimised, with reasons.
+                  InputSchema:
+                    Type: object
+                    Properties:
+                      dummy: {Type: string, Description: Unused}
+
+  AgentRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Ref AppId
+      Description: FinOps Supervisor and specialist agents on Amazon Nova (direct code deployment)
+      RoleArn: !GetAtt RuntimeRole.Arn
+      AgentRuntimeArtifact:
+        CodeConfiguration:
+          Code:
+            S3: {Bucket: !Ref ArtifactBucket, Prefix: !Ref AgentKey}
+          Runtime: PYTHON_3_13
+          EntryPoint: [main.py]
+      NetworkConfiguration: {NetworkMode: PUBLIC}
+      EnvironmentVariables:
+        GATEWAY_URL: !GetAtt AgentGateway.GatewayUrl
+        MEMORY_ID: !GetAtt AgentMemory.MemoryId
+        TABLE_NAME: !Ref Table
+        MODEL_PRO: !Sub '${InferencePrefix}.amazon.nova-pro-v1:0'
+        MODEL_LITE: !Sub '${InferencePrefix}.amazon.nova-lite-v1:0'
+        MODEL_MICRO: !Sub '${InferencePrefix}.amazon.nova-micro-v1:0'
+
+  # ------------------------------------------------------------------ API
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AppName}-api'
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [!Sub 'https://${DomainName}']
+        AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 3600
+
+  JwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: cognito
+      AuthorizerType: JWT
+      IdentitySource: ['$request.header.Authorization']
+      JwtConfiguration:
+        Audience: [!Ref UserPoolClient]
+        Issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 29000
+
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'ANY /api/{proxy+}'
+      Target: !Sub 'integrations/${ApiIntegration}'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref JwtAuthorizer
+
+  ApiPreflightRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: 'OPTIONS /api/{proxy+}'
+      Target: !Sub 'integrations/${ApiIntegration}'
+      AuthorizationType: NONE
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 20, ThrottlingRateLimit: 10}
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/api/*'
+
+  # ------------------------------------------------------------------ Edge and DNS
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AppName}-site-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub 'Autonomous FinOps Agent (${AppName})'
+        Aliases: [!Ref DomainName]
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig: {OriginAccessIdentity: ''}
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          AllowedMethods: [GET, HEAD]
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+        CustomErrorResponses:
+          - {ErrorCode: 403, ResponseCode: 200, ResponsePagePath: /index.html, ErrorCachingMinTTL: 0}
+          - {ErrorCode: 404, ResponseCode: 200, ResponsePagePath: /index.html, ErrorCachingMinTTL: 0}
+        ViewerCertificate:
+          AcmCertificateArn: !Ref Certificate
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals: {'AWS:SourceArn': !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}'}
+
+  DnsA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+
+  DnsAAAA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: AAAA
+      AliasTarget: {DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2}
+
+Outputs:
+  Region: {Value: !Ref 'AWS::Region'}
+  AppName: {Value: !Ref AppName}
+  AdminGroup: {Value: !Ref AdminsGroup}
+  SiteUrl: {Value: !Sub 'https://${DomainName}'}
+  ApiUrl: {Value: !GetAtt HttpApi.ApiEndpoint}
+  UserPoolId: {Value: !Ref UserPool}
+  UserPoolClientId: {Value: !Ref UserPoolClient}
+  CognitoDomain: {Value: !Sub '${AppName}-${AWS::AccountId}.auth.${AWS::Region}.amazoncognito.com'}
+  SiteBucket: {Value: !Ref SiteBucket}
+  DistributionId: {Value: !Ref Distribution}
+  TableName: {Value: !Ref Table}
+  GatewayUrl: {Value: !GetAtt AgentGateway.GatewayUrl}
+  RuntimeArn: {Value: !GetAtt AgentRuntime.AgentRuntimeArn}
+  MemoryId: {Value: !GetAtt AgentMemory.MemoryId}
