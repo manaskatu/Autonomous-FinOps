@@ -160,7 +160,8 @@ def main():
               open(SETTINGS_FILE, "w"), indent=1)
     if "frontend" in steps:
         fe = os.path.join(ROOT, "frontend")
-        site_cfg = {"apiUrl": out["ApiUrl"], "cognitoDomain": out["CognitoDomain"], "clientId": out["UserPoolClientId"], "region": region, "account": account}
+        site_cfg = {"apiUrl": "",  # same origin: CloudFront sends /api/* to API Gateway
+                    "directApiUrl": out["ApiUrl"], "cognitoDomain": out["CognitoDomain"], "clientId": out["UserPoolClientId"], "region": region, "account": account}
         cfg_path = os.path.join(BUILD, "config.json")
         json.dump(site_cfg, open(cfg_path, "w"), indent=1)
         site = f"s3://{out['SiteBucket']}"

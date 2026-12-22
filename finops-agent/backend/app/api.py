@@ -247,7 +247,9 @@ def session_start(ev, body, params, q):
     """The browser calls this once after sign-in so the audit row carries the IP address and browser."""
     http = ev["requestContext"]["http"]
     cl = claims(ev)
-    c.record_login(cl["sub"], email_of(ev), "SESSION_START", "api", ip=http.get("sourceIp"), user_agent=http.get("userAgent"))
+    fwd = (ev.get("headers") or {}).get("x-forwarded-for", "")   # through CloudFront the source IP is the edge; the viewer is first here
+    ip = fwd.split(",")[0].strip() or http.get("sourceIp")
+    c.record_login(cl["sub"], email_of(ev), "SESSION_START", "api", ip=ip, user_agent=http.get("userAgent"))
     return {"ok": True}
 
 

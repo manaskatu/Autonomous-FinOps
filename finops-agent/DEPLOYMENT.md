@@ -76,7 +76,7 @@ About 85 percent is AWS Cost Explorer API requests (0.01 USD each); Nova tokens,
 | Stack update fails: AgentCore runtime "process exited unexpectedly" | Python error in `agent/`; run `python -m compileall agent` |
 | Certificate stays pending | The domain is not in the hosted zone, or the zone is not delegated from the registrar |
 | Sign-in loops back to the login page | The domain you open must equal `--domain` (callback URL) |
-| Pages show 'Failed to fetch' | Check `build/outputs.json` ApiUrl equals `apiUrl` in the site's `config.json`; re-run `deploy.py frontend` |
+| Pages show 'Failed to fetch' or 'Cannot reach the service' | The browser calls the API on the site's own domain (CloudFront sends `/api/*` to API Gateway), so `config.json` must have `apiUrl` set to an empty string. Re-run `deploy.py frontend`. If it persists, the user's network is blocking the site or Cognito domain |
 | Model access denied | Enable Amazon Nova Lite and Pro in Bedrock model access for the region |
 
 ## 10. What is not hard-coded

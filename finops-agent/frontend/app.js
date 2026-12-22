@@ -38,7 +38,12 @@ function logout() { sessionStorage.removeItem(KEY); location.href = `https://${c
 async function api(method, path, body) {
   const s = session();
   if (!s) { location.reload(); throw new Error('Signed out'); }
-  const r = await fetch(cfg.apiUrl + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + s.access }, body: body ? JSON.stringify(body) : undefined });
+  let r;
+  try {
+    r = await fetch((cfg.apiUrl || '') + path, { method, headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + s.access }, body: body ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    throw new Error('Cannot reach the service (' + e.message + '). Check your network or VPN, then reload the page.');
+  }
   const data = await r.json().catch(() => ({}));
   if (r.status === 401) { sessionStorage.removeItem(KEY); location.reload(); }
   if (!r.ok) throw new Error(data.error || `Request failed (${r.status})`);
